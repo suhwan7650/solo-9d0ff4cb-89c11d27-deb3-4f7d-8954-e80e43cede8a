@@ -56,3 +56,51 @@ services:
       interval: 3s
       timeout: 3s
       retries: 10
+
+  # One-shot: publish the short-TTL (3s) sample record to both authoritative
+  # nodes so the /docs flow has a ready domain immediately after `up`.
+  sample-seed:
+    build: .
+    command: ["python", "-m", "app.sample_seed"]
+    environment:
+      NODE1_API: http://ns1:8053
+      NODE2_API: http://ns2:8054
+    depends_on:
+      ns1:
+        condition: service_healthy
+      ns2:
+        condition: service_healthy
+    restart: "no"
+
+  # Local TXT caching forwarder for the renewal client.  It only queries the
+  # two authoritative nodes above (never any external resolver).  Host ports:
+  #   DNS  : 127.0.0.1:5353 (UDP+TCP)  -> container :53
+  #   HTTP : http://127.0.0.1:8080/docs (Swagger; enter a domain in
+  #          GET /api/lookup to see the forwarder's real DNS answer)
+  forwarder:
+    build: .
+    command: ["python", "-m", "app.forwarder", "--dns-port", "53", "--api-port", "8080"]
+    environment:
+      UPSTREAM1_ID: ns1
+      UPSTREAM1_DNS: ns1:53
+      UPSTREAM2_ID: ns2
+      UPSTREAM2_DNS: ns2:53
+      GRACE_PERIOD: "15"          # seconds after original TTL expiry for TTL-0 stale answers
+      UPSTREAM_TIMEOUT: "1.5"     # per-upstream DNS query timeout
+      EMPTY_TTL: "10"             # how long an adopted empty NOERROR is cached
+    ports:
+      - "5353:53/udp"
+      - "5353:53/tcp"
+      - "8080:8080"
+    depends_on:
+      ns1:
+        condition: service_healthy
+      ns2:
+        condition: service_healthy
+      sample-seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10

@@ -11,6 +11,6 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY app /app/app
 
-EXPOSE 8000 8053 8054 53/udp 53/tcp
+EXPOSE 8000 8053 8054 8080 53/udp 53/tcp
 
 CMD ["python", "-m", "app.planner"]

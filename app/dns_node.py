@@ -12,7 +12,8 @@ import argparse
 import logging
 import os
 import threading
-from typing import Dict, List, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Tuple
 
 import uvicorn
 from dnslib import QTYPE, RR, TXT
@@ -47,6 +48,7 @@ class ZoneStore:
         self._lock = threading.RLock()
         self._tx: Dict[str, Dict[str, int]] = {}  # name -> {value: generation}
         self._name_gen: Dict[str, int] = {}       # name -> newest applied gen
+        self._name_ttl: Dict[str, int] = {}        # name -> TTL from latest push
         self.last_generation: int = -1
         self.version: int = 0
 
@@ -56,11 +58,17 @@ class ZoneStore:
         return n + "."
 
     def entries(self, name: str) -> List[Tuple[str, int]]:
-        """Return ``(value, ttl)`` for a name, in stable order."""
+        """Return ``(value, ttl)`` for a name, in stable order.
+
+        The TTL is the one carried by the latest push for that name (the
+        planner/sample may request a short TTL for a demo name); names never
+        pushed with an explicit TTL fall back to the node default.
+        """
         name = self.norm(name)
         with self._lock:
+            ttl = self._name_ttl.get(name, self.default_ttl)
             return sorted(
-                ((v, self.default_ttl) for v in self._tx.get(name, {})),
+                ((v, ttl) for v in self._tx.get(name, {})),
                 key=lambda item: item[0],
             )
 
@@ -94,6 +102,7 @@ class ZoneStore:
             values = sorted(set(values))
             current = self._tx.get(name, {})
             unchanged = sorted(current) == values
+            self._name_ttl[name] = max(1, int(ttl))
             if values:
                 self._tx[name] = {v: generation for v in values}
             else:
@@ -114,8 +123,13 @@ class ZoneStore:
 
 
 class ZoneResolver(BaseResolver):
-    def __init__(self, store: ZoneStore) -> None:
+    def __init__(self, store: ZoneStore, delay_provider: Optional[Callable[[], float]] = None) -> None:
         self.store = store
+        # Returns the DNS response delay in milliseconds (demo/test hook).
+        # The delay is applied *after* the reply is built, so a query that
+        # was in flight when the zone changed still carries the old answer --
+        # exactly what the forwarder's late-refresh interleaving test needs.
+        self.delay_provider = delay_provider
 
     def resolve(self, request, handler):
         reply = request.reply()
@@ -132,6 +146,9 @@ class ZoneResolver(BaseResolver):
             reply = request.reply()
             reply.header.aa = 1
             reply.header.tc = 1
+        delay_ms = self.delay_provider() if self.delay_provider is not None else 0
+        if delay_ms and delay_ms > 0:
+            time.sleep(max(0.0, float(delay_ms)) / 1000.0)
         return reply
 
 
@@ -159,6 +176,7 @@ def build_app(store: ZoneStore) -> FastAPI:
     app.state.fail_after = -1
     app.state.push_count = 0
     app.state.delay_ms = 0
+    app.state.dns_delay_ms = 0
 
     @app.get("/health")
     def health():
@@ -171,6 +189,7 @@ def build_app(store: ZoneStore) -> FastAPI:
             "pushing_enabled": app.state.fail_after < 0
             or app.state.push_count <= app.state.fail_after,
             "delay_ms": app.state.delay_ms,
+            "dns_delay_ms": app.state.dns_delay_ms,
         }
 
     @app.get("/zone")
@@ -257,17 +276,31 @@ def build_app(store: ZoneStore) -> FastAPI:
         app.state.delay_ms = max(0, ms)
         return {"node": store.node, "delay_ms": app.state.delay_ms}
 
+    @app.post("/admin/dns-delay")
+    def set_dns_delay(ms: int = 0):
+        """Delay every DNS reply by ``ms`` milliseconds (demo/test hook).
+
+        The delay is inserted after the answer is built, so an in-flight
+        query keeps the record set it read when it started -- used to
+        reproduce a slow authoritative node whose old refresh comes back
+        after a newer refresh was already adopted by the forwarder.
+        """
+        app.state.dns_delay_ms = max(0, min(ms, 10000))
+        return {"node": store.node, "dns_delay_ms": app.state.dns_delay_ms}
+
     @app.post("/admin/reset")
     def reset():
         """Demo/test only: clear the zone and the failure/delay hooks."""
         with store._lock:
             store._tx.clear()
             store._name_gen.clear()
+            store._name_ttl.clear()
             store.last_generation = -1
             store.version = 0
         app.state.fail_after = -1
         app.state.push_count = 0
         app.state.delay_ms = 0
+        app.state.dns_delay_ms = 0
         return {"node": store.node, "ok": True}
 
     return app
@@ -286,7 +319,8 @@ def main() -> None:
     )
 
     store = ZoneStore(args.node, args.ttl)
-    resolver = ZoneResolver(store)
+    app = build_app(store)
+    resolver = ZoneResolver(store, delay_provider=lambda: app.state.dns_delay_ms)
     quiet = DNSLogger(log="-request,-reply,-truncated,-error")
     servers = [
         DNSServer(resolver, address="0.0.0.0", port=args.dns_port, tcp=False, logger=quiet),
@@ -296,7 +330,7 @@ def main() -> None:
         s.start_thread()
 
     log.info("node=%s dns=:%s api=:%s", args.node, args.dns_port, args.api_port)
-    uvicorn.run(build_app(store), host="0.0.0.0", port=args.api_port, log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=args.api_port, log_level="warning")
 
 
 if __name__ == "__main__":
