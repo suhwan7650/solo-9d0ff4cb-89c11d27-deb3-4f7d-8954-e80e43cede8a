@@ -1,0 +1,58 @@
+services:
+  ns1:
+    build: .
+    command: ["python", "-m", "app.dns_node", "--node", "ns1", "--dns-port", "53", "--api-port", "8053"]
+    environment:
+      NODE_NAME: ns1
+      ZONE_TTL: "300"
+    ports:
+      - "5301:53/udp"
+      - "5301:53/tcp"
+      - "8053:8053"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8053/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  ns2:
+    build: .
+    command: ["python", "-m", "app.dns_node", "--node", "ns2", "--dns-port", "53", "--api-port", "8054"]
+    environment:
+      NODE_NAME: ns2
+      ZONE_TTL: "300"
+    ports:
+      - "5302:53/udp"
+      - "5302:53/tcp"
+      - "8054:8054"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8054/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  planner:
+    build: .
+    command: ["python", "-m", "app.planner"]
+    environment:
+      NODE1_ID: ns1
+      NODE1_API: http://ns1:8053
+      NODE1_DNS: ns1:53
+      NODE2_ID: ns2
+      NODE2_API: http://ns2:8054
+      NODE2_DNS: ns2:53
+      ZONE_TTL: "300"
+      PUBLISH_MODE: immediate
+      COALESCE_MS: "250"
+    ports:
+      - "8000:8000"
+    depends_on:
+      ns1:
+        condition: service_healthy
+      ns2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10

@@ -1,0 +1,4 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+dnslib==0.9.26
+httpx==0.28.1
